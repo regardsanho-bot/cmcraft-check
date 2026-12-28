@@ -1,0 +1,240 @@
+$ErrorActionPreference = 'SilentlyContinue'
+$desk = [Environment]::GetFolderPath('Desktop')
+$out = Join-Path $desk 'mc_check.txt'
+$a = $env:APPDATA
+$u = $env:USERPROFILE
+
+$found = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+function Add-Inst([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    try {
+        if (!(Test-Path -LiteralPath $path -PathType Container)) { return }
+        $full = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).FullName.TrimEnd('\')
+        if ($full -match '\\(\$Recycle\.Bin|Windows|System Volume Information|Downloads)(\\|$)') { return }
+        if ((Test-Path -LiteralPath "$full\mods" -PathType Container) -or
+            (Test-Path -LiteralPath "$full\resourcepacks" -PathType Container) -or
+            (Test-Path -LiteralPath "$full\versions" -PathType Container) -or
+            (Test-Path -LiteralPath "$full\logs\latest.log" -PathType Leaf)) {
+            [void]$found.Add($full)
+        }
+    } catch {}
+}
+
+# 1. Standard launcher paths
+$patterns = @(
+    "$a\.minecraft",
+    "$a\.minecraft\versions\*",
+    "$a\.tlauncher\legacy\Minecraft\game",
+    "$a\.tlauncher\legacy\Minecraft\game\versions\*",
+    "$a\PrismLauncher\instances\*",
+    "$a\ModrinthApp\profiles\*",
+    "$a\MultiMC\instances\*",
+    "$u\curseforge\minecraft\Instances\*",
+    "$a\ATLauncher\instances\*",
+    "$a\xmcl\instances\*"
+)
+foreach ($pat in $patterns) {
+    foreach ($it in (Get-Item $pat -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
+        Add-Inst $it.FullName
+        Add-Inst "$($it.FullName)\minecraft"
+        Add-Inst "$($it.FullName)\.minecraft"
+    }
+}
+
+# 2. Custom InstanceDir from PrismLauncher / MultiMC configs
+foreach ($cfg in @("$a\PrismLauncher\prismlauncher.cfg", "$a\MultiMC\multimc.cfg")) {
+    if (Test-Path -LiteralPath $cfg) {
+        $line = Get-Content -LiteralPath $cfg | Where-Object { $_ -match '^InstanceDir=' } | Select-Object -First 1
+        if ($line) {
+            $idir = ($line -replace '^InstanceDir=', '').Trim().Replace('/', '\')
+            foreach ($it in (Get-ChildItem -LiteralPath $idir -Directory -Force -ErrorAction SilentlyContinue)) {
+                Add-Inst $it.FullName
+                Add-Inst "$($it.FullName)\minecraft"
+                Add-Inst "$($it.FullName)\.minecraft"
+            }
+        }
+    }
+}
+
+# 3. Scan all fixed & removable (USB) drives up to depth 7
+$skipNames = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+foreach ($s in @(
+    'Windows','Program Files','Program Files (x86)','ProgramData','$Recycle.Bin',
+    'System Volume Information','Recovery','PerfLogs','Config.Msi','MSOCache',
+    'WindowsApps','node_modules','.git','SteamLibrary','Epic Games','Downloads'
+)) { [void]$skipNames.Add($s) }
+
+$drives = [System.IO.DriveInfo]::GetDrives() | Where-Object { ($_.DriveType -eq 'Fixed' -or $_.DriveType -eq 'Removable') -and $_.IsReady }
+Write-Host "Scanning drives: $(($drives.Name) -join ', ')..."
+foreach ($dr in $drives) {
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    $stack.Push(@($dr.RootDirectory.FullName, 0))
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        $dir = [string]$cur[0]
+        $dep = [int]$cur[1]
+        $subDirs = $null
+        try {
+            $subDirs = [System.IO.Directory]::GetDirectories($dir)
+        } catch { continue }
+
+        $hasLogs = $false
+        $hasMods = $false
+        $hasVersions = $false
+        $hasRp = $false
+        foreach ($sd in $subDirs) {
+            $name = [System.IO.Path]::GetFileName($sd)
+            if ($name -eq 'mods') { $hasMods = $true }
+            elseif ($name -eq 'logs') { $hasLogs = $true }
+            elseif ($name -eq 'versions') { $hasVersions = $true }
+            elseif ($name -eq 'resourcepacks') { $hasRp = $true }
+        }
+        $hasMcMarker = $false
+        if ($hasMods -and ($hasLogs -or $hasVersions -or $hasRp -or (Test-Path -LiteralPath "$dir\options.txt" -PathType Leaf))) {
+            $hasMcMarker = $true
+        } elseif ($hasVersions -and ($hasLogs -or $hasRp)) {
+            $hasMcMarker = $true
+        } elseif ($hasLogs -and (Test-Path -LiteralPath "$dir\logs\latest.log" -PathType Leaf)) {
+            $hasMcMarker = $true
+        }
+
+        if ($hasMcMarker) {
+            Add-Inst $dir
+            if ($hasVersions -and $dep -lt 7) {
+                $vdir = Join-Path $dir 'versions'
+                try {
+                    foreach ($vd in [System.IO.Directory]::GetDirectories($vdir)) {
+                        $stack.Push(@($vd, $dep + 1))
+                    }
+                } catch {}
+            }
+            continue
+        }
+
+        if ($dep -ge 7) { continue }
+        foreach ($sd in $subDirs) {
+            $name = [System.IO.Path]::GetFileName($sd)
+            if ($skipNames.Contains($name)) { continue }
+            if ($dir -like '*\AppData\Local' -and ($name -eq 'Temp' -or $name -eq 'Microsoft' -or $name -eq 'Packages' -or $name -eq 'Google')) { continue }
+            if ($dir -like '*\AppData' -and $name -eq 'LocalLow') { continue }
+            $stack.Push(@($sd, $dep + 1))
+        }
+    }
+}
+
+$ds = @($found | Sort-Object)
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+function Get-Tag([string]$text) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+    $hash = $sha256.ComputeHash($bytes)
+    return ([BitConverter]::ToString($hash) -replace '-', '').ToLower()
+}
+
+$raw = New-Object System.Collections.Generic.List[string]
+$raw.Add("CMCraft $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Drives: $(($drives.Name) -join ',') | Instances: $($ds.Count)")
+
+foreach ($d in $ds) {
+    $raw.Add("== $d ==")
+    foreach ($f in 'mods', 'resourcepacks', 'versions', 'logs') {
+        $p = Join-Path $d $f
+        if (!(Test-Path -LiteralPath $p)) { continue }
+        $dt = (Get-Item -LiteralPath $p -Force).LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
+        $raw.Add("[$f] $dt")
+        foreach ($i in (Get-ChildItem -LiteralPath $p -Force | Sort-Object Name)) {
+            $t = $i.LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
+            if ($i.PSIsContainer) {
+                $raw.Add("D $($i.Name) | $t")
+            } else {
+                $kb = [int]($i.Length / 1KB)
+                $line = "F $($i.Name) | ${kb}KB | $t"
+                $inspectMod = ($f -eq 'mods') -and ($i.Extension -in @('.jar', '.zip') -or $i.Name -match '\.(jar|zip)\.disabled$')
+                if ($inspectMod) {
+                    $h = (Get-FileHash -LiteralPath $i.FullName -Algorithm SHA1).Hash
+                    $m = '?'
+                    try {
+                        $z = [IO.Compression.ZipFile]::OpenRead($i.FullName)
+                        foreach ($n in 'fabric.mod.json', 'quilt.mod.json', 'META-INF/neoforge.mods.toml', 'META-INF/mods.toml') {
+                            $e = $z.GetEntry($n)
+                            if ($e) {
+                                $sr = New-Object IO.StreamReader($e.Open())
+                                $x = $sr.ReadToEnd()
+                                $sr.Dispose()
+                                if ($n -like '*.json') {
+                                    $j = $x | ConvertFrom-Json
+                                    $m = if ($j.id) { "fab:$($j.id)|$($j.version)" } else { "q:$($j.quilt_loader.id)|$($j.quilt_loader.version)" }
+                                } else {
+                                    $id = if ($x -match 'modId\s*=\s*"([^"]+)"') { $Matches[1] } else { '?' }
+                                    $ver = if ($x -match 'version\s*=\s*"([^"]+)"') { $Matches[1] } else { '?' }
+                                    $m = "toml:$id|$ver"
+                                }
+                                break
+                            }
+                        }
+                        $z.Dispose()
+                    } catch { $m = 'ERR' }
+                    $line += " | $h | $m"
+                }
+                $raw.Add($line)
+            }
+        }
+        if ($f -eq 'logs') {
+            $ll = Join-Path $p 'latest.log'
+            if (Test-Path -LiteralPath $ll -PathType Leaf) {
+                $inMods = $false
+                $inForgeMods = $false
+                $lm = New-Object System.Collections.Generic.List[string]
+                $head = Get-Content -LiteralPath $ll -TotalCount 600 -Encoding UTF8 -ErrorAction SilentlyContinue
+                foreach ($hl in $head) {
+                    if ($hl -match 'Loading Minecraft .+ with .+|ModLauncher running:') {
+                        $raw.Add("L $($hl.Trim())")
+                    } elseif ($hl -match 'Loading \d+ mods:') {
+                        $inMods = $true
+                        continue
+                    } elseif ($inMods) {
+                        if ($hl -match '^\t-\s+(\S+\s+\S+)') {
+                            $lm.Add($Matches[1])
+                        } elseif ($hl -match '^\[') {
+                            $inMods = $false
+                        }
+                    } elseif ($hl -match 'Mod List:') {
+                        $inForgeMods = $true
+                        continue
+                    } elseif ($inForgeMods) {
+                        if ($hl -match '^\s*\|\s*(\S+\s+\S+)' -or $hl -match '^\s+(\S+\.(?:jar|zip))\s+') {
+                            $lm.Add($Matches[1])
+                        } elseif ($hl -match '^\[') {
+                            $inForgeMods = $false
+                        }
+                    }
+                }
+                if ($lm.Count -gt 0) { $raw.Add("LM ($($lm.Count)): $($lm -join ', ')") }
+                $seenRp = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+                foreach ($rm in (Select-String -LiteralPath $ll -Pattern 'Reloading ResourceManager:\s*(.+)$' -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                    $rpVal = $rm.Matches[0].Groups[1].Value.Trim()
+                    if ($seenRp.Add($rpVal)) {
+                        $ts = if ($rm.Line -match '^(\[[^\]]+\])') { "$($Matches[1]) " } else { '' }
+                        $raw.Add("LRP: $ts$rpVal")
+                    }
+                }
+            }
+        }
+    }
+}
+
+$prev = 'CM26'
+$outLines = New-Object System.Collections.Generic.List[string]
+for ($idx = 0; $idx -lt $raw.Count; $idx++) {
+    $content = $raw[$idx]
+    $n = $idx + 1
+    $prev = (Get-Tag "$prev|$n|$content").Substring(0, 8)
+    $tag = $prev.Substring(0, 4)
+    $outLines.Add(("{0:D4}:{1} | {2}" -f $n, $tag, $content))
+}
+$sig = (Get-Tag "$prev|END|$($raw.Count)").Substring(0, 16)
+$outLines.Add("SIG:$($raw.Count):$sig")
+$sha256.Dispose()
+
+[System.IO.File]::WriteAllLines($out, $outLines, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "OK ($($ds.Count) inst, $($raw.Count) lines): $out"
