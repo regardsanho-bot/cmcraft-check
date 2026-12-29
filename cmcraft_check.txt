@@ -161,7 +161,7 @@ function Add-Inst([string]$path) {
     try {
         if (!(Test-Path -LiteralPath $path -PathType Container)) { return }
         $full = (Get-Item -LiteralPath $path -Force -ErrorAction Stop).FullName.TrimEnd('\')
-        if ($full -match '\\(\$Recycle\.Bin|Windows|System Volume Information|Downloads)(\\|$)') { return }
+        if ($full -match '\\(\$Recycle\.Bin|Windows|System Volume Information|Downloads|Roblox)(\\|$)') { return }
         if ((Test-Path -LiteralPath "$full\mods" -PathType Container) -or
             (Test-Path -LiteralPath "$full\resourcepacks" -PathType Container) -or
             (Test-Path -LiteralPath "$full\versions" -PathType Container) -or
@@ -270,7 +270,7 @@ foreach ($dr in $drives) {
             if ($dep -le 1 -and ($name -eq 'SteamLibrary' -or $name -eq 'Epic Games')) { continue }
             if ($name -eq 'node_modules' -or $name -eq '.git') { continue }
             if ($hasMcMarker -and $mcHeavySkip.Contains($name)) { continue }
-            if ($dir -like '*\AppData\Local' -and ($name -eq 'Temp' -or $name -eq 'Microsoft' -or $name -eq 'Packages' -or $name -eq 'Google')) { continue }
+            if ($dir -like '*\AppData\Local' -and ($name -eq 'Temp' -or $name -eq 'Microsoft' -or $name -eq 'Packages' -or $name -eq 'Google' -or $name -eq 'Roblox')) { continue }
             if ($dir -like '*\AppData' -and $name -eq 'LocalLow') { continue }
             # Avoid infinite symlink/junction loops during drive walk
             try {
