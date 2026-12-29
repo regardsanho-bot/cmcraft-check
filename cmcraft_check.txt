@@ -4,6 +4,156 @@ $out = Join-Path $desk 'mc_check.txt'
 $a = $env:APPDATA
 $u = $env:USERPROFILE
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+
+function Get-Tag([string]$text) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+    return ([BitConverter]::ToString($sha256.ComputeHash($bytes)) -replace '-', '').ToLower()
+}
+
+function Clean-Line([string]$s) {
+    if ($null -eq $s) { return '' }
+    return ($s -replace '[\r\n\t]+', ' ').Trim()
+}
+
+function Get-AttrTag($item) {
+    $flags = @()
+    if ($item.Attributes -band [IO.FileAttributes]::Hidden) { $flags += 'H' }
+    if ($item.Attributes -band [IO.FileAttributes]::System) { $flags += 'S' }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $flags += 'LINK' }
+    if ($flags.Count -gt 0) { return " [$($flags -join ',')]" }
+    return ''
+}
+
+function Hide-Tokens([string]$s) {
+    if ([string]::IsNullOrEmpty($s)) { return '' }
+    $r = $s -replace '(--(?:klToken|accessToken|refreshToken|authToken|token|session|sessionId|password)[,\s=]+)[^\s,\]]+', '$1***'
+    $r = $r -replace '(?i)((?:access_token|sessionid|refresh_token|password)[=:]\s*)[^\s,;&\]]+', '$1***'
+    $r = $r -replace '(?i)(Bearer\s+)[^\s,\]]+', '$1***'
+    $r = $r -replace 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '***'
+    return $r
+}
+
+function Test-ZipMagic([string]$filePath) {
+    try {
+        $fs = [IO.File]::Open($filePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            if ($fs.Length -lt 22) { return $false }
+            $buf = New-Object byte[] 4
+            $read = $fs.Read($buf, 0, 4)
+            return ($read -ge 2 -and $buf[0] -eq 0x50 -and $buf[1] -eq 0x4B)
+        } finally {
+            $fs.Dispose()
+        }
+    } catch { return $false }
+}
+
+function Get-StreamText($zipEntry) {
+    $sr = New-Object IO.StreamReader($zipEntry.Open(), [Text.Encoding]::UTF8, $true)
+    try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+}
+
+function Parse-TomlMods([string]$tomlText) {
+    $clean = ($tomlText -split "`r?`n" | ForEach-Object { $_ -replace '#.*$', '' }) -join "`n"
+    $ids = @([regex]::Matches($clean, 'modId\s*=\s*["'']([^"'']+)["'']') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    $vers = @([regex]::Matches($clean, 'version\s*=\s*["'']([^"'']+)["'']') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+    $idStr = if ($ids.Count -gt 0) { ($ids | Select-Object -First 6) -join ',' } else { '?' }
+    $verStr = if ($vers.Count -gt 0) { $vers[0] } else { '?' }
+    return "toml:$idStr|$verStr"
+}
+
+function Parse-ModStream([IO.Compression.ZipArchive]$zip) {
+    foreach ($n in 'fabric.mod.json', 'quilt.mod.json', 'META-INF/neoforge.mods.toml', 'META-INF/mods.toml') {
+        $e = $zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -ieq $n } | Select-Object -First 1
+        if (-not $e) { continue }
+        $x = Get-StreamText $e
+        if ($n -like '*.json') {
+            $j = $x | ConvertFrom-Json
+            if ($j.id) { return "fab:$($j.id)|$($j.version)" }
+            if ($j.quilt_loader -and $j.quilt_loader.id) { return "q:$($j.quilt_loader.id)|$($j.quilt_loader.version)" }
+            return 'json:?'
+        }
+        return Parse-TomlMods $x
+    }
+    return '?'
+}
+
+function Inspect-ModArchive([IO.FileInfo]$file) {
+    $h = ''
+    try { $h = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA1).Hash } catch { $h = 'HASH_ERR' }
+    $m = '?'
+    $jij = @()
+    try {
+        $z = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+        try {
+            $m = Parse-ModStream $z
+            foreach ($je in ($z.Entries | Where-Object { $_.FullName -match '(?i)^META-INF[/\\]jars[/\\][^/\\]+\.jar$' })) {
+                $jn = [IO.Path]::GetFileName($je.FullName)
+                if ($jn.Length -gt 48) { $jn = $jn.Substring(0, 48) }
+                try {
+                    $ms = New-Object IO.MemoryStream
+                    $es = $je.Open()
+                    $es.CopyTo($ms)
+                    $es.Dispose()
+                    $ms.Position = 0
+                    $iz = New-Object IO.Compression.ZipArchive($ms, [IO.Compression.ZipArchiveMode]::Read)
+                    try {
+                        $im = Parse-ModStream $iz
+                        if ($im -ne '?' -and $im -ne 'json:?') {
+                            $jij += "$jn($im)"
+                        } else {
+                            $jij += $jn
+                        }
+                    } finally { $iz.Dispose(); $ms.Dispose() }
+                } catch { $jij += $jn }
+                if ($jij.Count -ge 12) { break }
+            }
+        } finally { $z.Dispose() }
+    } catch { $m = 'ERR' }
+    $extra = if ($jij.Count -gt 0) { " | jij:$($jij -join ',')" } else { '' }
+    return " | $h | $m$extra"
+}
+
+function Format-PackDesc($mj) {
+    if (-not $mj -or -not $mj.pack) { return '' }
+    $rawDesc = $mj.pack.description
+    if ($null -eq $rawDesc) { return '' }
+    $desc = if ($rawDesc -is [string]) {
+        $rawDesc
+    } elseif ($rawDesc.text) {
+        "$($rawDesc.text)"
+    } else {
+        "$rawDesc"
+    }
+    $desc = ($desc -replace '\s+', ' ').Trim()
+    if ($desc.Length -gt 60) { $desc = $desc.Substring(0, 60) + '...' }
+    return $desc
+}
+
+$rpTexPat = '(?i)((textures|models)[/\\]block[/\\].*(lava|water|ore|debris|stone|xray|fullbright|netherrack|deepslate|gravel|dirt|sand|tuff|andesite|diorite|granite|end_stone|basalt|blackstone|obsidian|glass)|blockstates[/\\].*(ore|debris|stone|lava|water|netherrack|deepslate)|shaders[/\\])'
+$modExtPat = '\.(jar|zip)(\.(disabled|bak|old|off))?$'
+$logKeyPat = '(?i)\b(xray|x-ray|baritone|wurst|meteor|aristois|impact|freecam|seedcracker|fullbright|killaura|auto_attack|tweakeroo|clearwaterlava|evolutiondlc|javaagent)\b'
+
+function Get-LoadedMods([string]$logPath) {
+    $inMods = $false
+    $inForgeMods = $false
+    $res = New-Object System.Collections.Generic.List[string]
+    $lines = Get-Content -LiteralPath $logPath -TotalCount 2500 -Encoding UTF8 -ErrorAction SilentlyContinue
+    foreach ($hl in $lines) {
+        if ($hl -match 'Loading \d+ mods:') { $inMods = $true; continue }
+        elseif ($inMods) {
+            if ($hl -match '^[\t ]+-\s+(\S+\s+\S+)') { $res.Add($Matches[1]) }
+            elseif ($hl -match '^\[') { $inMods = $false }
+        } elseif ($hl -match 'Mod List:') { $inForgeMods = $true; continue }
+        elseif ($inForgeMods) {
+            if ($hl -match '^\s*\|\s*(\S+\s+\S+)' -or $hl -match '^\s+(\S+\.(?:jar|zip))\s+') { $res.Add($Matches[1]) }
+            elseif ($hl -match '^\[') { $inForgeMods = $false }
+        }
+    }
+    return $res
+}
+
 $found = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
 function Add-Inst([string]$path) {
     if ([string]::IsNullOrWhiteSpace($path)) { return }
@@ -14,7 +164,8 @@ function Add-Inst([string]$path) {
         if ((Test-Path -LiteralPath "$full\mods" -PathType Container) -or
             (Test-Path -LiteralPath "$full\resourcepacks" -PathType Container) -or
             (Test-Path -LiteralPath "$full\versions" -PathType Container) -or
-            (Test-Path -LiteralPath "$full\logs\latest.log" -PathType Leaf)) {
+            (Test-Path -LiteralPath "$full\logs\latest.log" -PathType Leaf) -or
+            (Test-Path -LiteralPath "$full\logs\debug.log" -PathType Leaf)) {
             [void]$found.Add($full)
         }
     } catch {}
@@ -41,12 +192,15 @@ foreach ($pat in $patterns) {
     }
 }
 
-# 2. Custom InstanceDir from PrismLauncher / MultiMC configs
+# 2. Custom InstanceDir from PrismLauncher / MultiMC configs (supports relative paths)
 foreach ($cfg in @("$a\PrismLauncher\prismlauncher.cfg", "$a\MultiMC\multimc.cfg")) {
     if (Test-Path -LiteralPath $cfg) {
         $line = Get-Content -LiteralPath $cfg | Where-Object { $_ -match '^InstanceDir=' } | Select-Object -First 1
         if ($line) {
             $idir = ($line -replace '^InstanceDir=', '').Trim().Replace('/', '\')
+            if (-not [IO.Path]::IsPathRooted($idir)) {
+                $idir = Join-Path (Split-Path $cfg -Parent) $idir
+            }
             foreach ($it in (Get-ChildItem -LiteralPath $idir -Directory -Force -ErrorAction SilentlyContinue)) {
                 Add-Inst $it.FullName
                 Add-Inst "$($it.FullName)\minecraft"
@@ -57,31 +211,38 @@ foreach ($cfg in @("$a\PrismLauncher\prismlauncher.cfg", "$a\MultiMC\multimc.cfg
 }
 
 # 3. Scan all fixed & removable (USB) drives up to depth 7
-$skipNames = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+# OS-heavy dirs skipped only at drive root (depth 0) so players can't hide mc inside a subfolder named e.g. SteamLibrary/Recovery
+$rootSkip = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
 foreach ($s in @(
     'Windows','Program Files','Program Files (x86)','ProgramData','$Recycle.Bin',
     'System Volume Information','Recovery','PerfLogs','Config.Msi','MSOCache',
-    'WindowsApps','node_modules','.git','SteamLibrary','Epic Games','Downloads'
-)) { [void]$skipNames.Add($s) }
+    'WindowsApps','SteamLibrary','Epic Games'
+)) { [void]$rootSkip.Add($s) }
+
+$mcHeavySkip = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+foreach ($s in @(
+    'assets','libraries','saves','screenshots','crash-reports','shaderpacks',
+    'config','runtime','mods','resourcepacks','logs','cache','natives','downloads','telemetry'
+)) { [void]$mcHeavySkip.Add($s) }
 
 $drives = [System.IO.DriveInfo]::GetDrives() | Where-Object { ($_.DriveType -eq 'Fixed' -or $_.DriveType -eq 'Removable') -and $_.IsReady }
 Write-Host "Scanning drives: $(($drives.Name) -join ', ')..."
 foreach ($dr in $drives) {
     $stack = New-Object System.Collections.Generic.Stack[object]
+    $visited = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
     $stack.Push(@($dr.RootDirectory.FullName, 0))
     while ($stack.Count -gt 0) {
         $cur = $stack.Pop()
         $dir = [string]$cur[0]
         $dep = [int]$cur[1]
+        if (-not $visited.Add($dir)) { continue }
+
         $subDirs = $null
         try {
             $subDirs = [System.IO.Directory]::GetDirectories($dir)
         } catch { continue }
 
-        $hasLogs = $false
-        $hasMods = $false
-        $hasVersions = $false
-        $hasRp = $false
+        $hasLogs = $false; $hasMods = $false; $hasVersions = $false; $hasRp = $false
         foreach ($sd in $subDirs) {
             $name = [System.IO.Path]::GetFileName($sd)
             if ($name -eq 'mods') { $hasMods = $true }
@@ -94,102 +255,64 @@ foreach ($dr in $drives) {
             $hasMcMarker = $true
         } elseif ($hasVersions -and ($hasLogs -or $hasRp)) {
             $hasMcMarker = $true
-        } elseif ($hasLogs -and (Test-Path -LiteralPath "$dir\logs\latest.log" -PathType Leaf)) {
+        } elseif ($hasLogs -and ((Test-Path -LiteralPath "$dir\logs\latest.log" -PathType Leaf) -or (Test-Path -LiteralPath "$dir\logs\debug.log" -PathType Leaf))) {
             $hasMcMarker = $true
         }
 
-        if ($hasMcMarker) {
-            Add-Inst $dir
-            if ($hasVersions -and $dep -lt 7) {
-                $vdir = Join-Path $dir 'versions'
-                try {
-                    foreach ($vd in [System.IO.Directory]::GetDirectories($vdir)) {
-                        $stack.Push(@($vd, $dep + 1))
-                    }
-                } catch {}
-            }
-            continue
-        }
-
+        if ($hasMcMarker) { Add-Inst $dir }
         if ($dep -ge 7) { continue }
+
         foreach ($sd in $subDirs) {
             $name = [System.IO.Path]::GetFileName($sd)
-            if ($skipNames.Contains($name)) { continue }
+            if ($name -eq 'Downloads' -or $name -eq '$Recycle.Bin' -or $name -eq 'System Volume Information') { continue }
+            if ($dep -eq 0 -and $rootSkip.Contains($name)) { continue }
+            if ($dep -le 1 -and ($name -eq 'SteamLibrary' -or $name -eq 'Epic Games')) { continue }
+            if ($name -eq 'node_modules' -or $name -eq '.git') { continue }
+            if ($hasMcMarker -and $mcHeavySkip.Contains($name)) { continue }
             if ($dir -like '*\AppData\Local' -and ($name -eq 'Temp' -or $name -eq 'Microsoft' -or $name -eq 'Packages' -or $name -eq 'Google')) { continue }
             if ($dir -like '*\AppData' -and $name -eq 'LocalLow') { continue }
-            $stack.Push(@($sd, $dep + 1))
+            # Avoid infinite symlink/junction loops during drive walk
+            try {
+                if ((New-Object IO.DirectoryInfo($sd)).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            } catch { continue }
+            $nextDep = $dep + 1
+            $stack.Push(@($sd, $nextDep))
         }
     }
 }
 
 $ds = @($found | Sort-Object)
-
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$sha256 = [System.Security.Cryptography.SHA256]::Create()
-function Get-Tag([string]$text) {
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
-    $hash = $sha256.ComputeHash($bytes)
-    return ([BitConverter]::ToString($hash) -replace '-', '').ToLower()
-}
-function Get-AttrTag($item) {
-    $at = ''
-    if ($item.Attributes -band [IO.FileAttributes]::Hidden) { $at += 'H' }
-    if ($item.Attributes -band [IO.FileAttributes]::System) { $at += 'S' }
-    if ($at) { return " [$at]" }
-    return ''
-}
-function Hide-Tokens([string]$s) {
-    return ($s -replace '(--(?:klToken|accessToken|refreshToken|authToken|token|session|password)[,\s=]+)[^\s,\]]+', '$1***' -replace '(?i)(Bearer\s+)[^\s,\]]+', '$1***' -replace 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '***')
-}
-function Get-LoadedMods([string]$logPath) {
-    $inMods = $false
-    $inForgeMods = $false
-    $res = New-Object System.Collections.Generic.List[string]
-    $lines = Get-Content -LiteralPath $logPath -TotalCount 2000 -Encoding UTF8 -ErrorAction SilentlyContinue
-    foreach ($hl in $lines) {
-        if ($hl -match 'Loading \d+ mods:') { $inMods = $true; continue }
-        elseif ($inMods) {
-            if ($hl -match '^[\t ]+-\s+(\S+\s+\S+)') { $res.Add($Matches[1]) }
-            elseif ($hl -match '^\[') { $inMods = $false }
-        } elseif ($hl -match 'Mod List:') { $inForgeMods = $true; continue }
-        elseif ($inForgeMods) {
-            if ($hl -match '^\s*\|\s*(\S+\s+\S+)' -or $hl -match '^\s+(\S+\.(?:jar|zip))\s+') { $res.Add($Matches[1]) }
-            elseif ($hl -match '^\[') { $inForgeMods = $false }
-        }
-    }
-    return $res
-}
-$modExtPat = '\.(jar|zip)(\.(disabled|bak|old|off))?$'
-$rpTexPat = '(?i)((textures|models)[/\\]block[/\\].*(lava|water|ore|debris|stone|xray|fullbright|netherrack|deepslate|gravel|dirt|sand|tuff|andesite|diorite|granite|end_stone|basalt|blackstone|obsidian|glass)|blockstates[/\\].*(ore|debris|stone|lava|water|netherrack|deepslate)|shaders[/\\])'
-$logKeyPat = '(?i)\b(xray|x-ray|baritone|wurst|meteor|aristois|impact|freecam|seedcracker|fullbright|killaura|auto_attack|tweakeroo|clearwaterlava|evolutiondlc)\b'
-
 $raw = New-Object System.Collections.Generic.List[string]
 $raw.Add("CMCraft $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Drives: $(($drives.Name) -join ',') | Instances: $($ds.Count)")
 
 foreach ($d in $ds) {
-    $raw.Add("== $d ==")
+    $raw.Add("== $(Clean-Line $d) ==")
     foreach ($f in 'mods', 'resourcepacks', 'versions', 'logs') {
         $p = Join-Path $d $f
         if (!(Test-Path -LiteralPath $p)) { continue }
-        $dt = (Get-Item -LiteralPath $p -Force).LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
-        $raw.Add("[$f] $dt")
+        $fItem = Get-Item -LiteralPath $p -Force
+        $dt = $fItem.LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
+        $fat = Get-AttrTag $fItem
+        $raw.Add("[$f]$fat $dt")
         $items = Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Sort-Object Name
         $modSubFiles = New-Object System.Collections.Generic.List[object]
+
         foreach ($i in $items) {
             $t = $i.LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
             $at = Get-AttrTag $i
             if ($i.PSIsContainer) {
                 if ($f -eq 'resourcepacks') {
                     $rpInfo = ''
-                    try {
-                        $meta = Join-Path $i.FullName 'pack.mcmeta'
-                        if (Test-Path -LiteralPath $meta -PathType Leaf) {
-                            $mj = Get-Content -LiteralPath $meta -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
-                            $desc = ("$($mj.pack.description)" -replace '\s+', ' ').Trim()
-                            if ($desc.Length -gt 60) { $desc = $desc.Substring(0, 60) + '...' }
+                    $meta = Join-Path $i.FullName 'pack.mcmeta'
+                    if (Test-Path -LiteralPath $meta -PathType Leaf) {
+                        try {
+                            $mj = Get-Content -LiteralPath $meta -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+                            $desc = Format-PackDesc $mj
                             if ($desc) { $rpInfo += " | desc:$desc" }
-                        }
-                        $assets = Join-Path $i.FullName 'assets\minecraft'
+                        } catch { $rpInfo += ' | meta:ERR' }
+                    }
+                    try {
+                        $assets = Join-Path $i.FullName 'assets'
                         if (Test-Path -LiteralPath $assets -PathType Container) {
                             $hits = @(Get-ChildItem -LiteralPath $assets -Recurse -File -Force -ErrorAction SilentlyContinue |
                                 Where-Object { $_.FullName -match $rpTexPat } |
@@ -197,23 +320,24 @@ foreach ($d in $ds) {
                             if ($hits.Count -gt 0) { $rpInfo += " | tex:$($hits -join ',')" }
                         }
                     } catch {}
-                    $raw.Add("D $($i.Name)$at | $t$rpInfo")
+                    $raw.Add("D $(Clean-Line $i.Name)$at | $t$rpInfo")
                 } elseif ($f -eq 'versions') {
-                    $raw.Add("D $($i.Name)$at | $t")
-                    foreach ($vf in (Get-ChildItem -LiteralPath $i.FullName -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.jar', '.json') } | Sort-Object FullName)) {
+                    $raw.Add("D $(Clean-Line $i.Name)$at | $t")
+                    foreach ($vf in (Get-ChildItem -LiteralPath $i.FullName -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Extension -in @('.jar', '.json') } | Sort-Object FullName)) {
                         $vrel = $vf.FullName.Substring($p.Length).TrimStart('\')
                         $vt = $vf.LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
                         $vkb = [int]($vf.Length / 1KB)
                         $vat = Get-AttrTag $vf
                         if ($vf.Extension -eq '.jar') {
                             $vh = (Get-FileHash -LiteralPath $vf.FullName -Algorithm SHA1).Hash
-                            $raw.Add("V $vrel$vat | ${vkb}KB | $vt | $vh")
+                            $raw.Add("V $(Clean-Line $vrel)$vat | ${vkb}KB | $vt | $vh")
                         } else {
-                            $raw.Add("V $vrel$vat | ${vkb}KB | $vt")
+                            $raw.Add("V $(Clean-Line $vrel)$vat | ${vkb}KB | $vt")
                         }
                     }
                 } else {
-                    $raw.Add("D $($i.Name)$at | $t")
+                    $raw.Add("D $(Clean-Line $i.Name)$at | $t")
                     if ($f -eq 'mods') {
                         foreach ($sf in (Get-ChildItem -LiteralPath $i.FullName -Recurse -Depth 6 -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
                             $modSubFiles.Add($sf)
@@ -222,119 +346,96 @@ foreach ($d in $ds) {
                 }
             } else {
                 $kb = [int]($i.Length / 1KB)
-                $line = "F $($i.Name)$at | ${kb}KB | $t"
-                $inspectMod = ($f -eq 'mods') -and ($i.Name -match $modExtPat)
-                if ($inspectMod) {
-                    $h = (Get-FileHash -LiteralPath $i.FullName -Algorithm SHA1).Hash
-                    $m = '?'
-                    try {
-                        $z = [IO.Compression.ZipFile]::OpenRead($i.FullName)
-                        foreach ($n in 'fabric.mod.json', 'quilt.mod.json', 'META-INF/neoforge.mods.toml', 'META-INF/mods.toml') {
-                            $e = $z.GetEntry($n)
-                            if ($e) {
-                                $sr = New-Object IO.StreamReader($e.Open())
-                                $x = $sr.ReadToEnd()
-                                $sr.Dispose()
-                                if ($n -like '*.json') {
-                                    $j = $x | ConvertFrom-Json
-                                    $m = if ($j.id) { "fab:$($j.id)|$($j.version)" } else { "q:$($j.quilt_loader.id)|$($j.quilt_loader.version)" }
-                                } else {
-                                    $id = if ($x -match 'modId\s*=\s*"([^"]+)"') { $Matches[1] } else { '?' }
-                                    $ver = if ($x -match 'version\s*=\s*"([^"]+)"') { $Matches[1] } else { '?' }
-                                    $m = "toml:$id|$ver"
-                                }
-                                break
-                            }
-                        }
-                        $z.Dispose()
-                    } catch { $m = 'ERR' }
-                    $line += " | $h | $m"
-                } elseif ($f -eq 'resourcepacks' -and $i.Extension -eq '.zip') {
+                $line = "F $(Clean-Line $i.Name)$at | ${kb}KB | $t"
+                if ($f -eq 'mods' -and (($i.Name -match $modExtPat) -or (Test-ZipMagic $i.FullName))) {
+                    $line += Inspect-ModArchive $i
+                } elseif ($f -eq 'resourcepacks' -and (($i.Extension -in @('.zip')) -or ($i.Name -match '\.zip\.(disabled|bak|old|off)$') -or (Test-ZipMagic $i.FullName))) {
                     $h = (Get-FileHash -LiteralPath $i.FullName -Algorithm SHA1).Hash
                     $rpInfo = ''
                     try {
                         $z = [IO.Compression.ZipFile]::OpenRead($i.FullName)
-                        $me = $z.GetEntry('pack.mcmeta')
-                        if ($me) {
-                            $sr = New-Object IO.StreamReader($me.Open())
-                            $mj = $sr.ReadToEnd() | ConvertFrom-Json
-                            $sr.Dispose()
-                            $desc = ("$($mj.pack.description)" -replace '\s+', ' ').Trim()
-                            if ($desc.Length -gt 60) { $desc = $desc.Substring(0, 60) + '...' }
-                            if ($desc) { $rpInfo += " | desc:$desc" }
-                        }
-                        $hits = @($z.Entries |
-                            Where-Object { $_.FullName -match $rpTexPat } |
-                            ForEach-Object { [IO.Path]::GetFileName($_.FullName) } | Sort-Object -Unique | Select-Object -First 12)
-                        if ($hits.Count -gt 0) { $rpInfo += " | tex:$($hits -join ',')" }
-                        $z.Dispose()
+                        try {
+                            $me = $z.Entries | Where-Object { ($_.FullName -replace '\\', '/') -ieq 'pack.mcmeta' } | Select-Object -First 1
+                            if ($me) {
+                                try {
+                                    $mj = (Get-StreamText $me) | ConvertFrom-Json
+                                    $desc = Format-PackDesc $mj
+                                    if ($desc) { $rpInfo += " | desc:$desc" }
+                                } catch { $rpInfo += ' | meta:ERR' }
+                            }
+                            $hits = @($z.Entries |
+                                Where-Object { $_.FullName -match $rpTexPat } |
+                                ForEach-Object { [IO.Path]::GetFileName($_.FullName) } | Sort-Object -Unique | Select-Object -First 12)
+                            if ($hits.Count -gt 0) { $rpInfo += " | tex:$($hits -join ',')" }
+                        } finally { $z.Dispose() }
                     } catch { $rpInfo = ' | ERR' }
                     $line += " | $h$rpInfo"
                 }
                 $raw.Add($line)
             }
         }
+
         foreach ($sf in $modSubFiles) {
             $rel = $sf.FullName.Substring($p.Length).TrimStart('\')
             $t = $sf.LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
             $kb = [int]($sf.Length / 1KB)
             $at = Get-AttrTag $sf
-            $line = "F $rel$at | ${kb}KB | $t"
-            if ($sf.Name -match $modExtPat) {
-                $h = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA1).Hash
-                $m = '?'
-                try {
-                    $z = [IO.Compression.ZipFile]::OpenRead($sf.FullName)
-                    foreach ($n in 'fabric.mod.json', 'quilt.mod.json', 'META-INF/neoforge.mods.toml', 'META-INF/mods.toml') {
-                        $e = $z.GetEntry($n)
-                        if ($e) {
-                            $sr = New-Object IO.StreamReader($e.Open())
-                            $x = $sr.ReadToEnd()
-                            $sr.Dispose()
-                            if ($n -like '*.json') {
-                                $j = $x | ConvertFrom-Json
-                                $m = if ($j.id) { "fab:$($j.id)|$($j.version)" } else { "q:$($j.quilt_loader.id)|$($j.quilt_loader.version)" }
-                            } else {
-                                $id = if ($x -match 'modId\s*=\s*"([^"]+)"') { $Matches[1] } else { '?' }
-                                $ver = if ($x -match 'version\s*=\s*"([^"]+)"') { $Matches[1] } else { '?' }
-                                $m = "toml:$id|$ver"
-                            }
-                            break
-                        }
-                    }
-                    $z.Dispose()
-                } catch { $m = 'ERR' }
-                $line += " | $h | $m"
+            $line = "F $(Clean-Line $rel)$at | ${kb}KB | $t"
+            if (($sf.Name -match $modExtPat) -or (Test-ZipMagic $sf.FullName)) {
+                $line += Inspect-ModArchive $sf
             }
             $raw.Add($line)
         }
+
         if ($f -eq 'logs') {
             $ll = Join-Path $p 'latest.log'
             $dl = Join-Path $p 'debug.log'
-            if (Test-Path -LiteralPath $ll -PathType Leaf) {
-                $head = Get-Content -LiteralPath $ll -TotalCount 2000 -Encoding UTF8 -ErrorAction SilentlyContinue
+            $hasLatest = Test-Path -LiteralPath $ll -PathType Leaf
+            $hasDebug = Test-Path -LiteralPath $dl -PathType Leaf
+            $hasGz = @($items | Where-Object { $_.Name -like '*.log.gz' }).Count -gt 0
+
+            if (-not $hasLatest -and ($hasDebug -or $hasGz)) {
+                $raw.Add("WARN: latest.log MISSING")
+            }
+
+            $primaryLog = if ($hasLatest) { $ll } elseif ($hasDebug) { $dl } else { $null }
+            if ($primaryLog) {
+                $head = Get-Content -LiteralPath $primaryLog -TotalCount 2500 -Encoding UTF8 -ErrorAction SilentlyContinue
                 foreach ($hl in $head) {
-                    if ($hl -match 'Loading Minecraft .+ with .+|ModLauncher running:') {
-                        $raw.Add("L $(Hide-Tokens $hl.Trim())")
+                    if ($hl -match 'Loading Minecraft .+ with .+|ModLauncher running:|-javaagent:') {
+                        $raw.Add("L $(Clean-Line (Hide-Tokens $hl))")
                     }
                 }
-                $lm = Get-LoadedMods $ll
-                if ($lm.Count -eq 0 -and (Test-Path -LiteralPath $dl -PathType Leaf)) {
+                $lm = Get-LoadedMods $primaryLog
+                if ($lm.Count -eq 0 -and $hasLatest -and $hasDebug) {
                     $lm = Get-LoadedMods $dl
                 }
                 if ($lm.Count -gt 0) { $raw.Add("LM ($($lm.Count)): $($lm -join ', ')") }
+
+                $rpCount = 0
                 $seenRp = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
-                foreach ($rm in (Select-String -LiteralPath $ll -Pattern 'Reloading ResourceManager:\s*(.+)$' -Encoding UTF8 -ErrorAction SilentlyContinue)) {
-                    $rpVal = $rm.Matches[0].Groups[1].Value.Trim()
+                foreach ($rm in (Select-String -LiteralPath $primaryLog -Pattern 'Reloading ResourceManager:\s*(.+)$' -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                    $rpVal = Clean-Line $rm.Matches[0].Groups[1].Value
                     if ($seenRp.Add($rpVal)) {
                         $ts = if ($rm.Line -match '^(\[[^\]]+\])') { "$($Matches[1]) " } else { '' }
                         $raw.Add("LRP: $ts$rpVal")
+                        $rpCount++
                     }
                 }
+                if ($rpCount -eq 0 -and $hasLatest -and $hasDebug) {
+                    foreach ($rm in (Select-String -LiteralPath $dl -Pattern 'Reloading ResourceManager:\s*(.+)$' -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                        $rpVal = Clean-Line $rm.Matches[0].Groups[1].Value
+                        if ($seenRp.Add($rpVal)) {
+                            $ts = if ($rm.Line -match '^(\[[^\]]+\])') { "$($Matches[1]) " } else { '' }
+                            $raw.Add("LRP: $ts$rpVal")
+                        }
+                    }
+                }
+
                 $seenKw = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
                 $kwCount = 0
-                foreach ($km in (Select-String -LiteralPath $ll -Pattern $logKeyPat -Encoding UTF8 -ErrorAction SilentlyContinue)) {
-                    $kl = Hide-Tokens ($km.Line.Trim())
+                foreach ($km in (Select-String -LiteralPath $primaryLog -Pattern $logKeyPat -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+                    $kl = Clean-Line (Hide-Tokens $km.Line)
                     if ($kl.Length -gt 140) { $kl = $kl.Substring(0, 140) + '...' }
                     if ($seenKw.Add($kl)) {
                         $raw.Add("LK: $kl")
@@ -350,7 +451,7 @@ foreach ($d in $ds) {
 $prev = 'CM26'
 $outLines = New-Object System.Collections.Generic.List[string]
 for ($idx = 0; $idx -lt $raw.Count; $idx++) {
-    $content = $raw[$idx]
+    $content = Clean-Line $raw[$idx]
     $n = $idx + 1
     $prev = (Get-Tag "$prev|$n|$content").Substring(0, 8)
     $tag = $prev.Substring(0, 4)
