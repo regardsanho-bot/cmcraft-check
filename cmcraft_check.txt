@@ -139,7 +139,7 @@ function Get-AttrTag($item) {
     return ''
 }
 function Hide-Tokens([string]$s) {
-    return ($s -replace '(--(?:klToken|accessToken|refreshToken|authToken|token|session|password)[,\s=]+)[^\s,\]]+', '$1***' -replace 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '***')
+    return ($s -replace '(--(?:klToken|accessToken|refreshToken|authToken|token|session|password)[,\s=]+)[^\s,\]]+', '$1***' -replace '(?i)(Bearer\s+)[^\s,\]]+', '$1***' -replace 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '***')
 }
 function Get-LoadedMods([string]$logPath) {
     $inMods = $false
@@ -149,7 +149,7 @@ function Get-LoadedMods([string]$logPath) {
     foreach ($hl in $lines) {
         if ($hl -match 'Loading \d+ mods:') { $inMods = $true; continue }
         elseif ($inMods) {
-            if ($hl -match '^\t-\s+(\S+\s+\S+)') { $res.Add($Matches[1]) }
+            if ($hl -match '^[\t ]+-\s+(\S+\s+\S+)') { $res.Add($Matches[1]) }
             elseif ($hl -match '^\[') { $inMods = $false }
         } elseif ($hl -match 'Mod List:') { $inForgeMods = $true; continue }
         elseif ($inForgeMods) {
@@ -159,7 +159,8 @@ function Get-LoadedMods([string]$logPath) {
     }
     return $res
 }
-$rpTexPat = '(?i)((textures|models)[/\\]block[/\\].*(lava|water|ore|debris|stone|xray|fullbright)|blockstates[/\\].*(ore|debris|stone|lava|water)|shaders[/\\])'
+$modExtPat = '\.(jar|zip)(\.(disabled|bak|old|off))?$'
+$rpTexPat = '(?i)((textures|models)[/\\]block[/\\].*(lava|water|ore|debris|stone|xray|fullbright|netherrack|deepslate|gravel|dirt|sand|tuff|andesite|diorite|granite|end_stone|basalt|blackstone|obsidian|glass)|blockstates[/\\].*(ore|debris|stone|lava|water|netherrack|deepslate)|shaders[/\\])'
 $logKeyPat = '(?i)\b(xray|x-ray|baritone|wurst|meteor|aristois|impact|freecam|seedcracker|fullbright|killaura|auto_attack|tweakeroo|clearwaterlava|evolutiondlc)\b'
 
 $raw = New-Object System.Collections.Generic.List[string]
@@ -192,28 +193,29 @@ foreach ($d in $ds) {
                         if (Test-Path -LiteralPath $assets -PathType Container) {
                             $hits = @(Get-ChildItem -LiteralPath $assets -Recurse -File -Force -ErrorAction SilentlyContinue |
                                 Where-Object { $_.FullName -match $rpTexPat } |
-                                ForEach-Object { $_.Name } | Sort-Object -Unique | Select-Object -First 8)
+                                ForEach-Object { $_.Name } | Sort-Object -Unique | Select-Object -First 12)
                             if ($hits.Count -gt 0) { $rpInfo += " | tex:$($hits -join ',')" }
                         }
                     } catch {}
                     $raw.Add("D $($i.Name)$at | $t$rpInfo")
                 } elseif ($f -eq 'versions') {
                     $raw.Add("D $($i.Name)$at | $t")
-                    foreach ($vf in (Get-ChildItem -LiteralPath $i.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.jar', '.json') } | Sort-Object Name)) {
+                    foreach ($vf in (Get-ChildItem -LiteralPath $i.FullName -Recurse -Depth 3 -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.jar', '.json') } | Sort-Object FullName)) {
+                        $vrel = $vf.FullName.Substring($p.Length).TrimStart('\')
                         $vt = $vf.LastWriteTime.ToString('yy-MM-dd HH:mm:ss')
                         $vkb = [int]($vf.Length / 1KB)
                         $vat = Get-AttrTag $vf
                         if ($vf.Extension -eq '.jar') {
                             $vh = (Get-FileHash -LiteralPath $vf.FullName -Algorithm SHA1).Hash
-                            $raw.Add("V $($i.Name)\$($vf.Name)$vat | ${vkb}KB | $vt | $vh")
+                            $raw.Add("V $vrel$vat | ${vkb}KB | $vt | $vh")
                         } else {
-                            $raw.Add("V $($i.Name)\$($vf.Name)$vat | ${vkb}KB | $vt")
+                            $raw.Add("V $vrel$vat | ${vkb}KB | $vt")
                         }
                     }
                 } else {
                     $raw.Add("D $($i.Name)$at | $t")
                     if ($f -eq 'mods') {
-                        foreach ($sf in (Get-ChildItem -LiteralPath $i.FullName -Recurse -Depth 2 -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
+                        foreach ($sf in (Get-ChildItem -LiteralPath $i.FullName -Recurse -Depth 6 -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName)) {
                             $modSubFiles.Add($sf)
                         }
                     }
@@ -221,7 +223,7 @@ foreach ($d in $ds) {
             } else {
                 $kb = [int]($i.Length / 1KB)
                 $line = "F $($i.Name)$at | ${kb}KB | $t"
-                $inspectMod = ($f -eq 'mods') -and ($i.Extension -in @('.jar', '.zip') -or $i.Name -match '\.(jar|zip)\.disabled$')
+                $inspectMod = ($f -eq 'mods') -and ($i.Name -match $modExtPat)
                 if ($inspectMod) {
                     $h = (Get-FileHash -LiteralPath $i.FullName -Algorithm SHA1).Hash
                     $m = '?'
@@ -263,7 +265,7 @@ foreach ($d in $ds) {
                         }
                         $hits = @($z.Entries |
                             Where-Object { $_.FullName -match $rpTexPat } |
-                            ForEach-Object { [IO.Path]::GetFileName($_.FullName) } | Sort-Object -Unique | Select-Object -First 8)
+                            ForEach-Object { [IO.Path]::GetFileName($_.FullName) } | Sort-Object -Unique | Select-Object -First 12)
                         if ($hits.Count -gt 0) { $rpInfo += " | tex:$($hits -join ',')" }
                         $z.Dispose()
                     } catch { $rpInfo = ' | ERR' }
@@ -278,7 +280,7 @@ foreach ($d in $ds) {
             $kb = [int]($sf.Length / 1KB)
             $at = Get-AttrTag $sf
             $line = "F $rel$at | ${kb}KB | $t"
-            if ($sf.Extension -in @('.jar', '.zip') -or $sf.Name -match '\.(jar|zip)\.disabled$') {
+            if ($sf.Name -match $modExtPat) {
                 $h = (Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA1).Hash
                 $m = '?'
                 try {
