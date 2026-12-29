@@ -91,6 +91,7 @@ function Inspect-ModArchive([IO.FileInfo]$file) {
             foreach ($je in ($z.Entries | Where-Object { $_.FullName -match '(?i)^META-INF[/\\]jars[/\\][^/\\]+\.jar$' })) {
                 $jn = [IO.Path]::GetFileName($je.FullName)
                 if ($jn.Length -gt 48) { $jn = $jn.Substring(0, 48) }
+                if ($je.Length -gt 20MB) { $jij += "$jn(big)"; if ($jij.Count -ge 12) { break }; continue }
                 try {
                     $ms = New-Object IO.MemoryStream
                     $es = $je.Open()
@@ -185,7 +186,7 @@ $patterns = @(
     "$a\xmcl\instances\*"
 )
 foreach ($pat in $patterns) {
-    foreach ($it in (Get-Item $pat -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
+    foreach ($it in (Get-Item $pat -Force -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
         Add-Inst $it.FullName
         Add-Inst "$($it.FullName)\minecraft"
         Add-Inst "$($it.FullName)\.minecraft"
@@ -396,6 +397,8 @@ foreach ($d in $ds) {
 
             if (-not $hasLatest -and ($hasDebug -or $hasGz)) {
                 $raw.Add("WARN: latest.log MISSING")
+            } elseif (-not $hasLatest -and -not $hasDebug -and -not $hasGz) {
+                $raw.Add("WARN: logs EMPTY")
             }
 
             $primaryLog = if ($hasLatest) { $ll } elseif ($hasDebug) { $dl } else { $null }
