@@ -188,7 +188,8 @@ foreach ($d in $ds) {
                 $head = Get-Content -LiteralPath $ll -TotalCount 600 -Encoding UTF8 -ErrorAction SilentlyContinue
                 foreach ($hl in $head) {
                     if ($hl -match 'Loading Minecraft .+ with .+|ModLauncher running:') {
-                        $raw.Add("L $($hl.Trim())")
+                        $safeLine = $hl.Trim() -replace '(--(?:klToken|accessToken|refreshToken|authToken|token|session|password)[,\s=]+)[^\s,\]]+', '$1***' -replace 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', '***'
+                        $raw.Add("L $safeLine")
                     } elseif ($hl -match 'Loading \d+ mods:') {
                         $inMods = $true
                         continue
